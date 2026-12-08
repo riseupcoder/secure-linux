@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 
 readonly COUNTRIES=(ru cn kp pk ir iq il tr vn ng)
@@ -10,16 +10,12 @@ readonly IPVERSE_URL="https://raw.githubusercontent.com/ipverse/geo-ip-blocks/ma
 readonly SPAMHAUS_V4="https://www.spamhaus.org/drop/drop_v4.json"
 readonly SPAMHAUS_V6="https://www.spamhaus.org/drop/drop_v6.json"
 
-readonly NFT_DIR="/etc/nftables"
-readonly NFT_FILE="$NFT_DIR/ip-blocklists.nft"
+readonly NFT_TABLE="ip_blocklists"
 
 readonly MAX_FILE_SIZE=10485760
 readonly MAX_TOTAL_PREFIXES=500000
 
-readonly TABLE="ip_blocklists"
-
 TEMP_DIR=""
-CANDIDATE=""
 
 info() {
     printf '[INFO] %s\n' "$*"
@@ -32,10 +28,6 @@ error() {
 cleanup() {
     if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
         rm -rf -- "$TEMP_DIR"
-    fi
-
-    if [[ -n "$CANDIDATE" && -f "$CANDIDATE" ]]; then
-        rm -f -- "$CANDIDATE"
     fi
 }
 
@@ -60,11 +52,11 @@ download_country_lists() {
                 --write-out '%{http_code}' \
                 "$url"); then
 
-                error "Download failed: $country ($family)"
+                error "IPverse download failed: $country ($family)"
                 return 1
             fi
 
-            # Some countries do not have IPv6 feeds.
+            # Some countries do not publish IPv6 feeds.
             if [[ "$family" == ipv6 && "$status" == 404 ]]; then
                 : > "$file"
                 continue
@@ -78,7 +70,7 @@ download_country_lists() {
             size=$(wc -c < "$file")
 
             if (( size > MAX_FILE_SIZE )); then
-                error "Feed exceeds size limit: $country ($family)"
+                error "IPverse feed exceeds size limit: $country ($family)"
                 return 1
             fi
         done
@@ -129,9 +121,12 @@ download_spamhaus_lists() {
             return 1
         fi
 
-        if ! jq -r \
-            'select(.type == null) | .cidr // empty' \
-            "$file" > "$output"; then
+        if ! jq -r '
+            if type == "array" then .[] else . end
+            | select(type == "object")
+            | select(.type == null)
+            | .cidr // empty
+        ' "$file" > "$output"; then
 
             error "Invalid Spamhaus JSON: $family"
             return 1
@@ -273,153 +268,66 @@ normalize_all_feeds() {
     info "Total prefixes: $total"
 }
 
-write_set() {
+write_set_update() {
     local set="$1"
-    local type="$2"
-    local file="$3"
+    local file="$2"
 
-    printf '    set %s {\n' "$set"
-    printf '        type %s\n' "$type"
-    printf '        flags interval\n'
-    printf '        auto-merge\n'
-    printf '        elements = {\n'
+    # An empty set needs no add-element command.
+    [[ -s "$file" ]] || return 0
 
-    if [[ -s "$file" ]]; then
-        awk '
-            NR > 1 { printf ",\n" }
-            { printf "            %s", $0 }
-            END { print "" }
-        ' "$file"
-    fi
+    printf 'add element inet %s %s {\n' "$NFT_TABLE" "$set"
 
-    printf '        }\n'
-    printf '    }\n'
+    awk '
+        NR > 1 { printf ",\n" }
+        { printf "    %s", $0 }
+        END { print "" }
+    ' "$file"
+
+    printf '}\n'
 }
 
-generate_ruleset() {
-    info "Generating nftables transaction"
+generate_transaction() {
+    local output="$TEMP_DIR/ip-blocklists.nft"
+
+    info "Generating nftables set update transaction"
 
     {
-        printf 'destroy table inet %s\n\n' "$TABLE"
+        # Flush existing elements, not the sets or their rules.
+        printf 'flush set inet %s block4\n' "$NFT_TABLE"
+        printf 'flush set inet %s block6\n' "$NFT_TABLE"
+        printf 'flush set inet %s drop4\n' "$NFT_TABLE"
+        printf 'flush set inet %s drop6\n\n' "$NFT_TABLE"
 
-        printf 'table inet %s {\n' "$TABLE"
+        write_set_update block4 "$TEMP_DIR/geo4"
+        write_set_update block6 "$TEMP_DIR/geo6"
+        write_set_update drop4 "$TEMP_DIR/drop4"
+        write_set_update drop6 "$TEMP_DIR/drop6"
 
-        write_set block4 ipv4_addr "$TEMP_DIR/geo4"
-        printf '\n'
-
-        write_set block6 ipv6_addr "$TEMP_DIR/geo6"
-        printf '\n'
-
-        write_set drop4 ipv4_addr "$TEMP_DIR/drop4"
-        printf '\n'
-
-        write_set drop6 ipv6_addr "$TEMP_DIR/drop6"
-        printf '\n'
-
-        cat <<'NFT'
-    chain input {
-        type filter hook input priority -1; policy accept;
-
-        ip saddr @block4 drop
-        ip6 saddr @block6 drop
-
-        ip saddr @drop4 drop
-        ip6 saddr @drop6 drop
-    }
-
-    chain output {
-        type filter hook output priority -1; policy accept;
-
-        ip daddr @block4 drop
-        ip6 daddr @block6 drop
-
-        ip daddr @drop4 drop
-        ip6 daddr @drop6 drop
-    }
-
-    chain forward {
-        type filter hook forward priority -1; policy accept;
-
-        ip saddr @block4 drop
-        ip daddr @block4 drop
-
-        ip6 saddr @block6 drop
-        ip6 daddr @block6 drop
-
-        ip saddr @drop4 drop
-        ip daddr @drop4 drop
-
-        ip6 saddr @drop6 drop
-        ip6 daddr @drop6 drop
-    }
-}
-NFT
-
-    } > "$TEMP_DIR/ip-blocklists.nft"
+    } > "$output"
 
     info "nftables transaction generated"
 }
 
-install_ruleset() {
-    info "Validating and applying IP blocklists"
+apply_transaction() {
+    local transaction="$TEMP_DIR/ip-blocklists.nft"
 
-    mkdir -p "$NFT_DIR"
+    info "Validating IP blocklist transaction"
 
-    # Stage inside /etc/nftables for correct SELinux access.
-    CANDIDATE=$(mktemp "$NFT_DIR/.ip-blocklists.XXXXXX")
-
-    install -m 644 "$TEMP_DIR/ip-blocklists.nft" "$CANDIDATE"
-
-    restorecon "$NFT_DIR" "$CANDIDATE"
-
-    # Validate without modifying the running firewall.
-    if ! nft -c -f "$CANDIDATE"; then
+    if ! nft -c -f "$transaction"; then
         error "nftables transaction validation failed"
         return 1
     fi
 
-    # Skip applying identical rules when the table is already loaded.
-    if [[ -f "$NFT_FILE" ]] &&
-       cmp -s "$CANDIDATE" "$NFT_FILE"; then
+    info "Applying IP blocklists"
 
-        if nft list table inet "$TABLE" >/dev/null 2>&1; then
-            rm -f "$CANDIDATE"
-            CANDIDATE=""
-
-            info "IP blocklists unchanged"
-            return 0
-        fi
-
-        # Configuration exists, but its table is not loaded.
-        if ! nft -f "$CANDIDATE"; then
-            error "Failed to load IP blocklists"
-            return 1
-        fi
-
-        rm -f "$CANDIDATE"
-        CANDIDATE=""
-
-        info "IP blocklists loaded"
-        return 0
-    fi
-
-    # nftables applies the complete file as one transaction.
-    if ! nft -f "$CANDIDATE"; then
+    # All commands are submitted as one nftables transaction.
+    # Existing sets are preserved if the transaction fails.
+    if ! nft -f "$transaction"; then
         error "Failed to apply IP blocklists"
         return 1
     fi
 
-    # Persist the successfully applied configuration.
-    if ! mv -f -- "$CANDIDATE" "$NFT_FILE"; then
-        error "Failed to install IP blocklists configuration"
-        return 1
-    fi
-
-    CANDIDATE=""
-
-    restorecon "$NFT_FILE"
-
-    info "IP blocklists updated and persisted"
+    info "IP blocklists successfully updated"
 }
 
 main() {
@@ -430,28 +338,31 @@ main() {
 
     local cmd
 
-    for cmd in curl jq awk sort wc nft install cmp mktemp \
-               restorecon mv rm mkdir; do
-
+    for cmd in curl jq awk sort wc nft mktemp rm; do
         command -v "$cmd" >/dev/null 2>&1 || {
             error "Required command not found: $cmd"
             exit 1
         }
     done
 
-    TEMP_DIR=$(mktemp -d)
+    TEMP_DIR=$(mktemp -d /run/ip-blocklists.XXXXXX)
     trap cleanup EXIT
 
     info "Starting IP blocklist update"
 
+    # Ensure the static nftables table and sets exist.
+    if ! nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+        error "nftables table inet $NFT_TABLE is not loaded"
+        exit 1
+    fi
+
     download_country_lists
     download_spamhaus_lists
     normalize_all_feeds
-    generate_ruleset
-    install_ruleset
+    generate_transaction
+    apply_transaction
 
     info "IP blocklist update completed"
 }
 
 main "$@"
-

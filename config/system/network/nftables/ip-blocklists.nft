@@ -1,0 +1,64 @@
+table inet ip_blocklists {
+    # IPverse country blocklists.
+    set block4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+    }
+
+    set block6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+    }
+
+    # Spamhaus DROP blocklists.
+    set drop4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+    }
+
+    set drop6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+    }
+
+    chain input {
+        type filter hook input priority -1; policy accept;
+
+        ip saddr @block4 drop
+        ip6 saddr @block6 drop
+
+        ip saddr @drop4 drop
+        ip6 saddr @drop6 drop
+    }
+
+    chain output {
+        type filter hook output priority -1; policy accept;
+
+        ip daddr @block4 drop
+        ip6 daddr @block6 drop
+
+        ip daddr @drop4 drop
+        ip6 daddr @drop6 drop
+    }
+
+    chain forward {
+        type filter hook forward priority -1; policy accept;
+
+        ip saddr @block4 drop
+        ip daddr @block4 drop
+
+        ip6 saddr @block6 drop
+        ip6 daddr @block6 drop
+
+        ip saddr @drop4 drop
+        ip daddr @drop4 drop
+
+        ip6 saddr @drop6 drop
+        ip6 daddr @drop6 drop
+    }
+}
+

@@ -51,12 +51,10 @@ setup_nftables() {
         "$CONFIG_DIR/system/network/nftables/base-firewall.nft" \
         /etc/nftables/base-firewall.nft
 
-    # Install initial IP blocklists configuration if missing.
-    if ! doas test -f /etc/nftables/ip-blocklists.nft; then
-        doas install -Dm644 \
-            "$CONFIG_DIR/system/network/nftables/ip-blocklists.nft" \
-            /etc/nftables/ip-blocklists.nft
-    fi
+    # Install static IP blocklists configuration.
+    doas install -Dm644 -C \
+        "$CONFIG_DIR/system/network/nftables/ip-blocklists.nft" \
+        /etc/nftables/ip-blocklists.nft
 
     # Ensure nftables configuration exists.
     if ! doas test -f /etc/sysconfig/nftables.conf; then
@@ -79,8 +77,9 @@ setup_nftables() {
             echo "$line" | doas tee -a /etc/sysconfig/nftables.conf >/dev/null
     done
 
-    # Load base firewall and initial IP blocklists rules.
-    doas systemctl enable --now nftables.service
+    # Load the base firewall and IP blocklists table.
+    doas systemctl enable nftables.service
+    doas systemctl restart nftables.service
 
     success "nftables configured and loaded"
 }
