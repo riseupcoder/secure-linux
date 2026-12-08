@@ -1,11 +1,12 @@
 [Unit]
-Description=Update GeoBlock IP lists
+Description=Update IP Blocklists
 Wants=network-online.target
+Requires=nftables.service
 After=network-online.target nftables.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/libexec/geoblock-update
+ExecStart=/usr/local/libexec/ip-blocklists-update
 
 TimeoutStartSec=10min
 

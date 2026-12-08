@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+umask 077
+
+readonly COUNTRIES=(ru cn kp pk ir iq il tr vn ng)
+
+readonly IPVERSE_URL="https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country"
+
+readonly SPAMHAUS_V4="https://www.spamhaus.org/drop/drop_v4.json"
+readonly SPAMHAUS_V6="https://www.spamhaus.org/drop/drop_v6.json"
+
+readonly NFT_DIR="/etc/nftables"
+readonly NFT_FILE="$NFT_DIR/ip-blocklists.nft"
+
+readonly MAX_FILE_SIZE=10485760
+readonly MAX_TOTAL_PREFIXES=500000
+
+readonly TABLE="ip_blocklists"
+
+TEMP_DIR=""
+CANDIDATE=""
+
+info() {
+    printf '[INFO] %s\n' "$*"
+}
+
+error() {
+    printf '[ERROR] %s\n' "$*" >&2
+}
+
+cleanup() {
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        rm -rf -- "$TEMP_DIR"
+    fi
+
+    if [[ -n "$CANDIDATE" && -f "$CANDIDATE" ]]; then
+        rm -f -- "$CANDIDATE"
+    fi
+}
+
+download_country_lists() {
+    info "Downloading IPverse country lists"
+
+    local country family file url status size
+
+    for country in "${COUNTRIES[@]}"; do
+        for family in ipv4 ipv6; do
+
+            file="$TEMP_DIR/$country.$family"
+            url="$IPVERSE_URL/$country/$country-$family.txt"
+
+            if ! status=$(curl \
+                --silent --show-error --location \
+                --proto '=https' --proto-redir '=https' \
+                --retry 2 --retry-delay 2 \
+                --connect-timeout 10 --max-time 60 \
+                --max-filesize "$MAX_FILE_SIZE" \
+                --output "$file" \
+                --write-out '%{http_code}' \
+                "$url"); then
+
+                error "Download failed: $country ($family)"
+                return 1
+            fi
+
+            # Some countries do not have IPv6 feeds.
+            if [[ "$family" == ipv6 && "$status" == 404 ]]; then
+                : > "$file"
+                continue
+            fi
+
+            if [[ "$status" != 200 || ! -s "$file" ]]; then
+                error "Invalid IPverse feed: $country ($family), HTTP $status"
+                return 1
+            fi
+
+            size=$(wc -c < "$file")
+
+            if (( size > MAX_FILE_SIZE )); then
+                error "Feed exceeds size limit: $country ($family)"
+                return 1
+            fi
+        done
+    done
+
+    info "IPverse feeds downloaded"
+}
+
+download_spamhaus_lists() {
+    info "Downloading Spamhaus DROP lists"
+
+    local family file url output size
+
+    for family in ipv4 ipv6; do
+
+        if [[ "$family" == ipv4 ]]; then
+            file="$TEMP_DIR/drop_v4.json"
+            url="$SPAMHAUS_V4"
+        else
+            file="$TEMP_DIR/drop_v6.json"
+            url="$SPAMHAUS_V6"
+        fi
+
+        output="$TEMP_DIR/drop.$family"
+
+        if ! curl \
+            --silent --show-error --fail --location \
+            --proto '=https' --proto-redir '=https' \
+            --retry 2 --retry-delay 2 \
+            --connect-timeout 10 --max-time 60 \
+            --max-filesize "$MAX_FILE_SIZE" \
+            --output "$file" \
+            "$url"; then
+
+            error "Spamhaus download failed: $family"
+            return 1
+        fi
+
+        if [[ ! -s "$file" ]]; then
+            error "Spamhaus feed is empty: $family"
+            return 1
+        fi
+
+        size=$(wc -c < "$file")
+
+        if (( size > MAX_FILE_SIZE )); then
+            error "Spamhaus feed exceeds size limit: $family"
+            return 1
+        fi
+
+        if ! jq -r \
+            'select(.type == null) | .cidr // empty' \
+            "$file" > "$output"; then
+
+            error "Invalid Spamhaus JSON: $family"
+            return 1
+        fi
+
+        if [[ ! -s "$output" ]]; then
+            error "No CIDRs found in Spamhaus feed: $family"
+            return 1
+        fi
+    done
+
+    info "Spamhaus feeds downloaded and extracted"
+}
+
+normalize_feeds() {
+    local family="$1"
+    local output="$2"
+
+    shift 2
+
+    if ! LC_ALL=C awk \
+        -v family="$family" \
+        -v limit="$MAX_TOTAL_PREFIXES" '
+
+        {
+            sub(/\r$/, "")
+            sub(/^[[:space:]]+/, "")
+            sub(/[[:space:]]+$/, "")
+        }
+
+        /^$/ || /^#/ {
+            next
+        }
+
+        {
+            if (split($0, cidr, "/") != 2 ||
+                cidr[2] !~ /^[0-9]+$/) {
+                invalid = 1
+                next
+            }
+
+            if (family == "ipv4") {
+
+                if (cidr[1] !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ ||
+                    cidr[2] + 0 > 32) {
+                    invalid = 1
+                    next
+                }
+
+                if (split(cidr[1], octets, /\./) != 4) {
+                    invalid = 1
+                    next
+                }
+
+                for (i = 1; i <= 4; i++) {
+                    if (octets[i] + 0 > 255) {
+                        invalid = 1
+                        next
+                    }
+                }
+
+            } else {
+
+                if (cidr[1] !~ /^[[:xdigit:].:]+$/ ||
+                    cidr[2] + 0 > 128) {
+                    invalid = 1
+                    next
+                }
+            }
+
+            if (++count > limit) {
+                invalid = 1
+                next
+            }
+
+            print
+        }
+
+        END {
+            if (invalid || (family == "ipv4" && count == 0))
+                exit 1
+        }
+
+    ' "$@" | LC_ALL=C sort -u > "$output"; then
+
+        error "Invalid or excessive $family feed data"
+        return 1
+    fi
+}
+
+normalize_all_feeds() {
+    local country
+    local total
+
+    local -a geo4_files=()
+    local -a geo6_files=()
+
+    for country in "${COUNTRIES[@]}"; do
+        geo4_files+=("$TEMP_DIR/$country.ipv4")
+        geo6_files+=("$TEMP_DIR/$country.ipv6")
+    done
+
+    info "Normalizing IPverse feeds"
+
+    normalize_feeds ipv4 "$TEMP_DIR/geo4" "${geo4_files[@]}"
+    normalize_feeds ipv6 "$TEMP_DIR/geo6" "${geo6_files[@]}"
+
+    info "Normalizing Spamhaus feeds"
+
+    normalize_feeds ipv4 "$TEMP_DIR/drop4" "$TEMP_DIR/drop.ipv4"
+    normalize_feeds ipv6 "$TEMP_DIR/drop6" "$TEMP_DIR/drop.ipv6"
+
+    [[ -s "$TEMP_DIR/geo4" ]] || {
+        error "IPverse IPv4 dataset is empty"
+        return 1
+    }
+
+    [[ -s "$TEMP_DIR/drop4" && -s "$TEMP_DIR/drop6" ]] || {
+        error "Spamhaus dataset is empty"
+        return 1
+    }
+
+    total=$(( \
+        $(wc -l < "$TEMP_DIR/geo4") + \
+        $(wc -l < "$TEMP_DIR/geo6") + \
+        $(wc -l < "$TEMP_DIR/drop4") + \
+        $(wc -l < "$TEMP_DIR/drop6") \
+    ))
+
+    if (( total > MAX_TOTAL_PREFIXES )); then
+        error "Total prefix count exceeds limit"
+        return 1
+    fi
+
+    info "IPverse IPv4: $(wc -l < "$TEMP_DIR/geo4")"
+    info "IPverse IPv6: $(wc -l < "$TEMP_DIR/geo6")"
+    info "Spamhaus IPv4: $(wc -l < "$TEMP_DIR/drop4")"
+    info "Spamhaus IPv6: $(wc -l < "$TEMP_DIR/drop6")"
+    info "Total prefixes: $total"
+}
+
+write_set() {
+    local set="$1"
+    local type="$2"
+    local file="$3"
+
+    printf '    set %s {\n' "$set"
+    printf '        type %s\n' "$type"
+    printf '        flags interval\n'
+    printf '        auto-merge\n'
+    printf '        elements = {\n'
+
+    if [[ -s "$file" ]]; then
+        awk '
+            NR > 1 { printf ",\n" }
+            { printf "            %s", $0 }
+            END { print "" }
+        ' "$file"
+    fi
+
+    printf '        }\n'
+    printf '    }\n'
+}
+
+generate_ruleset() {
+    info "Generating nftables transaction"
+
+    {
+        printf 'destroy table inet %s\n\n' "$TABLE"
+
+        printf 'table inet %s {\n' "$TABLE"
+
+        write_set block4 ipv4_addr "$TEMP_DIR/geo4"
+        printf '\n'
+
+        write_set block6 ipv6_addr "$TEMP_DIR/geo6"
+        printf '\n'
+
+        write_set drop4 ipv4_addr "$TEMP_DIR/drop4"
+        printf '\n'
+
+        write_set drop6 ipv6_addr "$TEMP_DIR/drop6"
+        printf '\n'
+
+        cat <<'NFT'
+    chain input {
+        type filter hook input priority -1; policy accept;
+
+        ip saddr @block4 drop
+        ip6 saddr @block6 drop
+
+        ip saddr @drop4 drop
+        ip6 saddr @drop6 drop
+    }
+
+    chain output {
+        type filter hook output priority -1; policy accept;
+
+        ip daddr @block4 drop
+        ip6 daddr @block6 drop
+
+        ip daddr @drop4 drop
+        ip6 daddr @drop6 drop
+    }
+
+    chain forward {
+        type filter hook forward priority -1; policy accept;
+
+        ip saddr @block4 drop
+        ip daddr @block4 drop
+
+        ip6 saddr @block6 drop
+        ip6 daddr @block6 drop
+
+        ip saddr @drop4 drop
+        ip daddr @drop4 drop
+
+        ip6 saddr @drop6 drop
+        ip6 daddr @drop6 drop
+    }
+}
+NFT
+
+    } > "$TEMP_DIR/ip-blocklists.nft"
+
+    info "nftables transaction generated"
+}
+
+install_ruleset() {
+    info "Validating and applying IP blocklists"
+
+    mkdir -p "$NFT_DIR"
+
+    # Stage inside /etc/nftables for correct SELinux access.
+    CANDIDATE=$(mktemp "$NFT_DIR/.ip-blocklists.XXXXXX")
+
+    install -m 644 "$TEMP_DIR/ip-blocklists.nft" "$CANDIDATE"
+
+    restorecon "$NFT_DIR" "$CANDIDATE"
+
+    # Validate without modifying the running firewall.
+    if ! nft -c -f "$CANDIDATE"; then
+        error "nftables transaction validation failed"
+        return 1
+    fi
+
+    # Skip applying identical rules when the table is already loaded.
+    if [[ -f "$NFT_FILE" ]] &&
+       cmp -s "$CANDIDATE" "$NFT_FILE"; then
+
+        if nft list table inet "$TABLE" >/dev/null 2>&1; then
+            rm -f "$CANDIDATE"
+            CANDIDATE=""
+
+            info "IP blocklists unchanged"
+            return 0
+        fi
+
+        # Configuration exists, but its table is not loaded.
+        if ! nft -f "$CANDIDATE"; then
+            error "Failed to load IP blocklists"
+            return 1
+        fi
+
+        rm -f "$CANDIDATE"
+        CANDIDATE=""
+
+        info "IP blocklists loaded"
+        return 0
+    fi
+
+    # nftables applies the complete file as one transaction.
+    if ! nft -f "$CANDIDATE"; then
+        error "Failed to apply IP blocklists"
+        return 1
+    fi
+
+    # Persist the successfully applied configuration.
+    if ! mv -f -- "$CANDIDATE" "$NFT_FILE"; then
+        error "Failed to install IP blocklists configuration"
+        return 1
+    fi
+
+    CANDIDATE=""
+
+    restorecon "$NFT_FILE"
+
+    info "IP blocklists updated and persisted"
+}
+
+main() {
+    if (( EUID != 0 )); then
+        error "This updater must run as root"
+        exit 1
+    fi
+
+    local cmd
+
+    for cmd in curl jq awk sort wc nft install cmp mktemp \
+               restorecon mv rm mkdir; do
+
+        command -v "$cmd" >/dev/null 2>&1 || {
+            error "Required command not found: $cmd"
+            exit 1
+        }
+    done
+
+    TEMP_DIR=$(mktemp -d)
+    trap cleanup EXIT
+
+    info "Starting IP blocklist update"
+
+    download_country_lists
+    download_spamhaus_lists
+    normalize_all_feeds
+    generate_ruleset
+    install_ruleset
+
+    info "IP blocklist update completed"
+}
+
+main "$@"
+

@@ -1,11 +1,12 @@
 [Unit]
-Description=Daily GeoBlock IP list update
+Description=Daily IP Blocklist Update
 
 [Timer]
 OnCalendar=daily
 Persistent=true
 RandomizedDelaySec=15m
-Unit=geoblock-update.service
+Unit=ip-blocklists-update.service
 
 [Install]
 WantedBy=timers.target
+

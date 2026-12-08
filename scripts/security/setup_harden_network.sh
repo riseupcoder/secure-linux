@@ -2,55 +2,84 @@
 
 set -euo pipefail
 
-setup_geoblock() {
-    info "Setting up GeoBlock"
+setup_ip_blocklists() {
+    info "Setting up IP blocklists"
 
+    install_packages curl jq
+
+    # Install the updater.
     doas install -Dm755 -C \
-        "$LIBEXEC_DIR/security/geoblock-update" \
-        /usr/local/libexec/geoblock-update
+        "$LIBEXEC_DIR/security/ip-blocklists-update" \
+        /usr/local/libexec/ip-blocklists-update
 
+    # Install systemd service.
     doas install -Dm644 -C \
-        "$CONFIG_DIR/system/systemd/geoblock/geoblock-update.service" \
-        /etc/systemd/system/geoblock-update.service
+        "$CONFIG_DIR/system/systemd/ip-blocklists/ip-blocklists-update.service" \
+        /etc/systemd/system/ip-blocklists-update.service
 
+    # Install systemd timer.
     doas install -Dm644 -C \
-        "$CONFIG_DIR/system/systemd/geoblock/geoblock-update.timer" \
-        /etc/systemd/system/geoblock-update.timer
+        "$CONFIG_DIR/system/systemd/ip-blocklists/ip-blocklists-update.timer" \
+        /etc/systemd/system/ip-blocklists-update.timer
 
+    # Reload systemd configuration.
     doas systemctl daemon-reload
-    sleep 3
-    doas systemctl restart geoblock-update.service
-    doas systemctl enable --now geoblock-update.timer
 
-    success "GeoBlock configured"
+    sleep 3
+
+    # Perform the initial update immediately.
+    doas systemctl restart ip-blocklists-update.service
+
+    # Enable daily automatic updates.
+    doas systemctl enable --now ip-blocklists-update.timer
+
+    success "IP blocklists configured"
 }
 
 setup_nftables() {
     info "Setting up nftables"
 
+    # We no longer need firewalld.
+    doas systemctl disable --now firewalld.service
+    remove_packages firewalld\*
+
+    # Removing firewalld may also remove nftables packages.
+    install_packages nftables nftables-services
+
+    # Install base firewall configuration.
     doas install -Dm644 -C \
         "$CONFIG_DIR/system/network/nftables/base-firewall.nft" \
         /etc/nftables/base-firewall.nft
 
+    # Install initial IP blocklists configuration if missing.
+    if ! doas test -f /etc/nftables/ip-blocklists.nft; then
+        doas install -Dm644 \
+            "$CONFIG_DIR/system/network/nftables/ip-blocklists.nft" \
+            /etc/nftables/ip-blocklists.nft
+    fi
+
+    # Ensure nftables configuration exists.
+    if ! doas test -f /etc/sysconfig/nftables.conf; then
+        error "Missing /etc/sysconfig/nftables.conf"
+        return 1
+    fi
+
+    # Register persistent nftables configuration includes.
     local includes=(
         "/etc/nftables/base-firewall.nft"
-        "/etc/nftables/geoblock.nft"
+        "/etc/nftables/ip-blocklists.nft"
     )
 
+    local f line
+
     for f in "${includes[@]}"; do
-        local line="include \"$f\""
+        line="include \"$f\""
+
         doas grep -qxF "$line" /etc/sysconfig/nftables.conf || \
             echo "$line" | doas tee -a /etc/sysconfig/nftables.conf >/dev/null
     done
 
-    # We no longer need firewalld so remove it
-    doas systemctl disable --now firewalld.service
-    remove_packages firewalld*
-
-    # Removing firewalld also removes nftables packages, so reinstall nftables.   
-    install_packages nftables nftables-services
-
-    # Load base firewall and GeoBlock rules.
+    # Load base firewall and initial IP blocklists rules.
     doas systemctl enable --now nftables.service
 
     success "nftables configured and loaded"
@@ -155,8 +184,8 @@ setup_harden_network() {
 
     info "Applying network hardening"
 
-    setup_geoblock
     setup_nftables
+    setup_ip_blocklists
 
     setup_unbound
     setup_dnsmasq
