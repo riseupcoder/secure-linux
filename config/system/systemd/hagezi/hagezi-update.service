@@ -3,7 +3,7 @@ Description=Update HaGeZi DNS blocklists
 Wants=network-online.target
 After=network-online.target
 
-ConditionPathIsDirectory=/etc/NetworkManager/dnsmasq.d
+ConditionPathIsDirectory=/etc/dnsmasq.d
 
 [Service]
 Type=oneshot
@@ -21,7 +21,7 @@ AmbientCapabilities=
 # Filesystem restrictions
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/etc/NetworkManager/dnsmasq.d
+ReadWritePaths=/etc/dnsmasq.d
 
 # Device and IPC restrictions
 PrivateTmp=yes

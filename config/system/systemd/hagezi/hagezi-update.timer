@@ -1,11 +1,10 @@
 [Unit]
-Description=Daily HaGeZi DNS blocklist update
+Description=HaGeZi DNS blocklist update timer
 
 [Timer]
-OnCalendar=daily
+OnCalendar=*-*-* 00/2:00:00
 Persistent=true
-
-RandomizedDelaySec=15m
+RandomizedDelaySec=5min
 AccuracySec=1min
 
 Unit=hagezi-update.service

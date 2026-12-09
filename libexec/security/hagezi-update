@@ -4,56 +4,57 @@ set -euo pipefail
 umask 077
 
 readonly BLOCKLIST_DIR="/etc/dnsmasq.d"
-readonly ULTIMATE_FILE="$BLOCKLIST_DIR/99-hagezi-ultimate.conf"
-readonly TIF_FILE="$BLOCKLIST_DIR/99-hagezi-tif.conf"
-
-readonly BASE_URL="https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/dnsmasq"
-readonly ULTIMATE_URL="$BASE_URL/ultimate.txt"
-readonly TIF_URL="$BASE_URL/tif.txt"
-
+readonly BASE_URL="https://hagezi-mirror.dnsbunker.org/dnsmasq"
+readonly GRACE=600
 readonly MAX_FILE_SIZE=104857600
 
 TEMP_DIR=""
-
-info() {
-    printf '[INFO] %s\n' "$*"
-}
-
-error() {
-    printf '[ERROR] %s\n' "$*" >&2
-}
+changed=0
+ultimate_update=0
+tif_update=0
 
 cleanup() {
-    [[ -n "$TEMP_DIR" ]] && rm -rf -- "$TEMP_DIR"
+    [[ -z "$TEMP_DIR" ]] || rm -rf -- "$TEMP_DIR"
 }
 
-download_feed() {
-    local url="$1"
-    local file="$2"
+expiration() {
+    local file="$1"
 
-    curl \
-        --silent --show-error --fail --location \
-        --proto '=https' --proto-redir '=https' \
-        --retry 3 --retry-delay 2 \
-        --connect-timeout 15 --max-time 300 \
-        --max-filesize "$MAX_FILE_SIZE" \
-        --output "$file" \
-        "$url"
+    date -u -d "$(
+        grep '^# Last modified:' "$file" | cut -d' ' -f4-7
+    ) UTC + $(
+        grep '^# Expires:' "$file" | cut -d' ' -f3,4
+    )" +%s
+}
 
-    [[ -s "$file" ]] || {
-        error "Downloaded feed is empty"
-        return 1
-    }
+check_expiration() {
+    local now feed file expiry
+
+    now=$(date -u +%s)
+
+    for feed in ultimate tif; do
+        file="$BLOCKLIST_DIR/99-hagezi-$feed.conf"
+        expiry=$(expiration "$file" 2>/dev/null) || expiry=0
+
+        if (( now >= expiry + GRACE )); then
+            printf '[INFO] %s expired\n' "$feed"
+
+            if [[ "$feed" == ultimate ]]; then
+                ultimate_update=1
+            else
+                tif_update=1
+            fi
+        else
+            printf '[INFO] %s is still valid\n' "$feed"
+        fi
+    done
 }
 
 validate_feed() {
     local file="$1"
 
-    # Allow only HaGeZi DNSMasq local-domain rules.
     if ! LC_ALL=C awk '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ {
-            next
-        }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
 
         {
             sub(/\r$/, "")
@@ -64,15 +65,9 @@ validate_feed() {
             }
 
             domain = substr($0, 8, length($0) - 8)
-
-            if (length(domain) > 253) {
-                invalid = 1
-                next
-            }
-
             labels = split(domain, parts, ".")
 
-            if (labels < 2) {
+            if (length(domain) > 253 || labels < 2) {
                 invalid = 1
                 next
             }
@@ -93,70 +88,131 @@ validate_feed() {
                 exit 1
         }
     ' "$file"; then
-        error "Invalid DNSMasq feed: $file"
+        printf '[ERROR] Invalid DNSMasq feed: %s\n' "$file" >&2
         return 1
     fi
 
-    # Let dnsmasq validate its own configuration syntax.
-    if ! dnsmasq --test --conf-file="$file" >/dev/null; then
-        error "DNSMasq validation failed: $file"
+    dnsmasq --test --conf-file="$file" >/dev/null
+}
+
+validate_expiration() {
+    local file="$1"
+    local expiry
+
+    expiry=$(expiration "$file") || {
+        error "Invalid expiration metadata: $file"
+        return 1
+    }
+
+    if (( expiry <= $(date -u +%s) )); then
+        error "Downloaded feed is already expired: $file"
         return 1
     fi
 }
 
-main() {
-    if (( EUID != 0 )); then
-        error "This updater must run as root"
-        exit 1
+update_feed() {
+    local feed="$1"
+    local target="$BLOCKLIST_DIR/99-hagezi-$feed.conf"
+    local downloaded="$TEMP_DIR/$feed.conf"
+    local status
+
+    printf '[INFO] Downloading %s\n' "$feed"
+
+    curl \
+        --silent --show-error --fail --location \
+        --proto '=https' --proto-redir '=https' \
+        --retry 3 --retry-delay 2 \
+        --connect-timeout 15 --max-time 300 \
+        --max-filesize "$MAX_FILE_SIZE" \
+        --remove-on-error \
+        --output "$downloaded" \
+        "$BASE_URL/$feed.txt"
+
+    [[ -s "$downloaded" ]] || {
+        printf '[ERROR] Empty feed: %s\n' "$feed" >&2
+        return 1
+    }
+
+    validate_feed "$downloaded"
+    validate_expiration "$downloaded"
+
+    chmod 644 "$downloaded"
+
+    if [[ -f "$target" ]]; then
+      if cmp -s "$downloaded" "$target"; then
+          printf '[INFO] %s unchanged\n' "$feed"
+          return 0
+      else
+          status=$?
+
+          if (( status != 1 )); then
+              error "Comparison failed (exit status $status): $feed"
+              return 1
+          fi
+      fi
+    else
+        printf '[INFO] No existing %s feed; installing first copy\n' "$feed"
     fi
 
-    local cmd
+    mv -f -- "$downloaded" "$target"
+    changed=1
 
-    for cmd in curl dnsmasq; do
-        command -v "$cmd" >/dev/null 2>&1 || {
-            error "Required command not found: $cmd"
-            exit 1
-        }
-    done
+    printf '[INFO] %s installed\n' "$feed"
+}
 
-    install -d -m 755 "$BLOCKLIST_DIR"
+process_feeds() {
+    if (( ultimate_update )); then
+        update_feed ultimate
+    fi
+
+    if (( tif_update )); then
+        update_feed tif
+    fi
+}
+
+restart_dnsmasq() {
+    if (( changed )); then
+        printf '[INFO] Restarting dnsmasq\n'
+        systemctl restart dnsmasq.service
+    else
+        printf '[INFO] No feed contents changed\n'
+    fi
+}
+
+main() {
+    local selection="${1:-check}"
+
+    (( EUID == 0 )) || {
+        printf '[ERROR] Must run as root\n' >&2
+        return 1
+    }
+
+    [[ $# -le 1 ]] || {
+        printf '[ERROR] Usage: hagezi-update [check|ultimate|tif|all]\n' >&2
+        return 2
+    }
+
+    case "$selection" in
+        check) check_expiration ;;
+        ultimate) ultimate_update=1 ;;
+        tif) tif_update=1 ;;
+        all) ultimate_update=1; tif_update=1 ;;
+        *)
+            printf '[ERROR] Invalid selection: %s\n' "$selection" >&2
+            return 2
+            ;;
+    esac
+
+    (( ultimate_update || tif_update )) || {
+        printf '[INFO] No feeds require updating\n'
+        return 0
+    }
 
     TEMP_DIR=$(mktemp -d "$BLOCKLIST_DIR/.hagezi.XXXXXX")
     trap cleanup EXIT
 
-    info "Downloading HaGeZi Ultimate"
-    download_feed "$ULTIMATE_URL" "$TEMP_DIR/ultimate.conf"
-
-    info "Downloading HaGeZi TIF"
-    download_feed "$TIF_URL" "$TEMP_DIR/tif.conf"
-
-    info "Validating HaGeZi feeds"
-    validate_feed "$TEMP_DIR/ultimate.conf"
-    validate_feed "$TEMP_DIR/tif.conf"
-
-    chmod 644 "$TEMP_DIR/ultimate.conf" "$TEMP_DIR/tif.conf"
-
-    local changed=0
-
-    if ! cmp -s "$TEMP_DIR/ultimate.conf" "$ULTIMATE_FILE" 2>/dev/null; then
-        mv -f -- "$TEMP_DIR/ultimate.conf" "$ULTIMATE_FILE"
-        changed=1
-    fi
-
-    if ! cmp -s "$TEMP_DIR/tif.conf" "$TIF_FILE" 2>/dev/null; then
-        mv -f -- "$TEMP_DIR/tif.conf" "$TIF_FILE"
-        changed=1
-    fi
-
-    if (( changed )); then
-        info "Reloading dnsmasq"
-
-        systemctl restart dnsmasq.service
-
-        info "HaGeZi blocklists updated successfully"
-    else
-        info "HaGeZi blocklists are already up to date"
-    fi
+    process_feeds
+    restart_dnsmasq
 }
 
 main "$@"
